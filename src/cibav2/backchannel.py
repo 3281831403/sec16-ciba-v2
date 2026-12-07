@@ -16,9 +16,9 @@ STAGES = ("parse", "begin", "poll", "decide", "issue")
 METHODS = ("poll", "ping")
 OUTCOMES = ("approved", "denied")
 AUTH_REQ = "urn:ietf:params:oauth:auth_req_id:"
-LOGIN = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
-IDT = re.compile(r"^[A-Za-z0-9_.-]{16,128}$")
-BINDING = re.compile(r"^[\x20-\x7e]{1,64}$")
+LOGIN = re.compile(r"^[a-z0-9][a-z0-9._-]{2,63}$")
+IDT = re.compile(r"^[^\s]{16,128}$")
+BINDING = re.compile(r"^[\x20-\x7e]{1,80}$")
 SCOPE = re.compile(r"^[a-z][a-z0-9:._-]{2,31}$")
 CLIENT = re.compile(r"^[a-z][a-z0-9._-]{2,31}$")
 MIN_INTERVAL = 5
@@ -150,7 +150,7 @@ def begin(parsed, request, ledger, now):
         ("login_hint", "id_token_hint", "binding_message", "requested_expiry"),
     )
     stamp = _int(now, 0, 10 ** 9)
-    if "login_hint" not in body and "id_token_hint" not in body:
+    if ("login_hint" in body) == ("id_token_hint" in body):
         _fail()
     if "login_hint" in body:
         hint = _text(body["login_hint"], 64)
@@ -162,13 +162,13 @@ def begin(parsed, request, ledger, now):
             _fail()
     binding = body.get("binding_message")
     if binding is None:
-        if not parsed["require_binding"]:
+        if parsed["require_binding"]:
             return _skip("begin", "binding")
     else:
-        if BINDING.match(_text(binding, 64)) is None:
+        if BINDING.match(_text(binding, 80)) is None:
             _fail()
     if "requested_expiry" in body:
-        expiry = body["requested_expiry"]
+        expiry = _int(body["requested_expiry"], MIN_EXPIRY, MAX_EXPIRY)
     else:
         expiry = parsed["max_expiry"]
     scopes = []
@@ -176,7 +176,7 @@ def begin(parsed, request, ledger, now):
         text = _text(item, 32)
         if SCOPE.match(text) is None or text in scopes:
             _fail()
-        if text not in parsed["scopes"][:1]:
+        if text not in parsed["scopes"]:
             return _skip("begin", "scope")
         scopes.append(text)
     material = "\n".join([parsed["client_id"], hint, " ".join(scopes), str(expiry)])
@@ -230,11 +230,11 @@ def poll_token(begun, ledger, auth_req_id, client_id, now):
     stamp = _int(now, 0, 10 ** 9)
     if entry["client_id"] != client:
         return _skip("poll", "client")
-    if stamp >= entry["expires_at"]:
+    if stamp > entry["expires_at"]:
         return _skip("poll", "expired")
     if entry["state"] == "denied":
         return _skip("poll", "denied")
-    if entry["polls"] > 0 and stamp <= entry["next_poll"]:
+    if entry["polls"] > 0 and stamp < entry["next_poll"]:
         return _skip("poll", "slow_down")
     entry["polls"] += 1
     entry["next_poll"] = stamp + entry["interval"]
@@ -266,6 +266,16 @@ def apply_callback(parsed, ledger, auth_req_id, outcome, now):
     stamp = _int(now, 0, 10 ** 9)
     if stamp > entry["expires_at"]:
         return _skip("decide", "expired")
+    if entry["state"] == outcome:
+        return {
+            "state": "decided",
+            "stage": "decide",
+            "stages": list(STAGES[:4]),
+            "outcome": outcome,
+            "entry": entry,
+            "auth_req_id": identifier,
+            "idempotent": True,
+        }
     if entry["state"] != "pending":
         return _skip("decide", "transition")
     entry["state"] = outcome
@@ -288,7 +298,6 @@ def issue(decided, now):
     stamp = _int(now, 0, 10 ** 9)
     if entry["state"] != "approved":
         return _skip("issue", "pending")
-    entry["used"] = False
     if entry["used"]:
         return _skip("issue", "consumed")
     if stamp > entry["expires_at"]:
@@ -306,7 +315,6 @@ def issue(decided, now):
         "expires_in": entry["expires_at"] - stamp,
         "scope": list(entry["scope"]),
         "auth_req_id": decided["auth_req_id"],
-        "client_id": decided["entry"]["client_id"],
     }
 
 
